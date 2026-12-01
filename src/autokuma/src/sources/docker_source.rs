@@ -251,44 +251,7 @@ impl Source for DockerSource {
                 )
             })?;
 
-            let system_info: bollard::config::SystemInfo = docker.info().await.unwrap_or_default();
-
-            if self.state.config.docker.source == config::DockerSource::Containers
-                || self.state.config.docker.source == config::DockerSource::Both
-            {
-                match get_kuma_containers(self.state.clone(), &docker).await {
-                    Ok(containers) => {
-                        entities.extend(get_entities_from_containers(
-                            self.state.clone(),
-                            &system_info,
-                            &containers,
-                        )?);
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to list Docker containers: {}", e);
-                    }
-                }
-            }
-
-            if self.state.config.docker.source == config::DockerSource::Services
-                || self.state.config.docker.source == config::DockerSource::Both
-            {
-                match get_kuma_services(self.state.clone(), &docker).await {
-                    Ok(services) => {
-                        entities.extend(get_entities_from_services(
-                            self.state.clone(),
-                            &system_info,
-                            &services,
-                        )?);
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to list Docker services (is this a Swarm node?): {}",
-                            e
-                        );
-                    }
-                }
-            }
+            self.collect_host(&docker, &mut entities).await?;
         }
 
         Ok(entities)
@@ -296,7 +259,83 @@ impl Source for DockerSource {
 }
 
 impl DockerSource {
+    async fn collect_host(
+        &self,
+        docker: &Docker,
+        entities: &mut Vec<(String, Entity)>,
+    ) -> Result<()> {
+        let system_info: bollard::config::SystemInfo = docker.info().await.unwrap_or_default();
+
+        if self.state.config.docker.source == config::DockerSource::Containers
+            || self.state.config.docker.source == config::DockerSource::Both
+        {
+            let containers = get_kuma_containers(self.state.clone(), docker).await?;
+            entities.extend(get_entities_from_containers(
+                self.state.clone(),
+                &system_info,
+                &containers,
+            )?);
+        }
+
+        if self.state.config.docker.source == config::DockerSource::Services
+            || self.state.config.docker.source == config::DockerSource::Both
+        {
+            let services = get_kuma_services(self.state.clone(), docker).await?;
+            entities.extend(get_entities_from_services(
+                self.state.clone(),
+                &system_info,
+                &services,
+            )?);
+        }
+        Ok(())
+    }
+
     pub fn new(state: Arc<AppState>) -> Self {
         Self { state }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        http::{StatusCode, Uri},
+        Json, Router,
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn required_docker_listings_propagate_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let config = serde_json::from_value(json!({
+            "kuma": {"url": "http://127.0.0.1", "tls": {}}, "docker": {"source":"both"},
+            "kubernetes": {}, "files": {}, "data_path": root.path()
+        }))
+        .unwrap();
+        let source = DockerSource::new(Arc::new(AppState::new(Arc::new(config)).unwrap()));
+        for unavailable in [Some("/containers/json"), Some("/services"), None] {
+            let app = Router::new().fallback(move |uri: Uri| async move {
+                if unavailable.is_some_and(|path| uri.path().ends_with(path)) {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"message":"offline"})),
+                    )
+                } else if uri.path().ends_with("/info") {
+                    (StatusCode::OK, Json(json!({})))
+                } else {
+                    (StatusCode::OK, Json(json!([])))
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let docker =
+                Docker::connect_with_http(&address, 2, bollard::API_DEFAULT_VERSION).unwrap();
+            let mut entities = Vec::new();
+            let result = source.collect_host(&docker, &mut entities).await;
+            assert_eq!(result.is_err(), unavailable.is_some(), "{unavailable:?}");
+            assert!(entities.is_empty());
+            server.abort();
+        }
     }
 }

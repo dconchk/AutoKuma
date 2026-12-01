@@ -81,21 +81,23 @@ async fn get_entities_from_file<P1: AsRef<Path>, P2: AsRef<Path>>(
         _ => vec![(file_id, value, tera::Context::new())],
     };
 
-    let entities = values
-        .into_iter()
-        .map(|(id, value, context)| {
-            get_entity_from_value(state.clone(), id.clone(), value, context).map(|e| (id, e))
-        })
-        .into_iter()
-        .filter_map(|r| {
-            r.log_warn(std::module_path!(), |e| {
-                format!("[{}] {}", file.display(), e)
-            })
-            .ok()
-        })
-        .collect();
-
-    return Ok(entities);
+    let mut entities = Vec::new();
+    for (id, value, context) in values {
+        match get_entity_from_value(state.clone(), id.clone(), value, context) {
+            Ok(entity) => entities.push((id, entity)),
+            Err(Error::NameNotFound(name)) => {
+                log::warn!(
+                    "[{}] Deferring {} until {} {} exists",
+                    file.display(),
+                    id,
+                    name.type_name(),
+                    name.name()
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(entities)
 }
 
 pub struct FileSource {
@@ -117,66 +119,84 @@ impl Source for FileSource {
     }
 
     async fn get_entities(&mut self) -> Result<Vec<(String, Entity)>> {
-        let mut entities = vec![];
-
-        let static_monitor_path = self
-            .state
-            .config
-            .static_monitors
-            .clone()
-            .unwrap_or_else(|| {
-                dirs::config_local_dir()
-                    .map(|dir| {
-                        dir.join("autokuma")
-                            .join("static-monitors")
-                            .to_string_lossy()
-                            .to_string()
-                    })
-                    .unwrap_or_default()
-            })
-            .to_owned();
-
-        let static_monitor_path = PathBuf::from(&static_monitor_path);
-        if tokio::fs::metadata(&static_monitor_path)
-            .await
-            .is_ok_and(|md| md.is_dir())
-        {
-            let files = WalkDir::new(&static_monitor_path)
-                .follow_links(self.state.config.files.follow_symlinks)
-                .into_iter()
-                .filter_entry(|e| {
-                    e.file_name()
-                        .to_str()
-                        .map(|s| !s.starts_with('.'))
-                        .unwrap_or(false)
-                })
-                .filter_map(|e| e.log_warn(std::module_path!(), |e| e.to_string()).ok())
-                .filter(|e| {
-                    e.file_type().is_file()
-                        || (self.state.config.files.follow_symlinks && e.file_type().is_symlink())
-                });
-
-            for file in files {
-                let file_path = file.path().strip_prefix(&static_monitor_path).unwrap();
-
-                if let Ok(file_entities) =
-                    get_entities_from_file(self.state.clone(), &static_monitor_path, file_path)
-                        .await
-                        .log_warn(std::module_path!(), |e| {
-                            format!("[{}] {}", file.path().display(), e)
-                        })
-                {
-                    entities.extend(file_entities);
-                }
-            }
+        let configured = self.state.config.static_monitors.as_ref();
+        let path = configured.map(PathBuf::from).or_else(|| {
+            dirs::config_local_dir().map(|dir| dir.join("autokuma").join("static-monitors"))
+        });
+        match path {
+            Some(path) => self.collect_directory(&path, configured.is_none()).await,
+            None => Ok(vec![]),
         }
-
-        Ok(entities)
     }
 }
 
 impl FileSource {
+    async fn collect_directory(
+        &self,
+        path: &Path,
+        optional: bool,
+    ) -> Result<Vec<(String, Entity)>> {
+        match tokio::fs::metadata(path).await {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) if optional => return Ok(vec![]),
+            Ok(_) => return Err(Error::IO(format!("{} is not a directory", path.display()))),
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(Error::IO(format!("{}: {}", path.display(), e))),
+        }
+
+        let files = WalkDir::new(path)
+            .follow_links(self.state.config.files.follow_symlinks)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|s| !s.starts_with('.'))
+            });
+        let mut entities = Vec::new();
+        for entry in files {
+            let entry = entry.map_err(|e| Error::IO(e.to_string()))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let relative = entry.path().strip_prefix(path).unwrap();
+            let file_entities = get_entities_from_file(self.state.clone(), path, relative)
+                .await
+                .log_warn(std::module_path!(), |e| {
+                    format!("[{}] {}", entry.path().display(), e)
+                })?;
+            entities.extend(file_entities);
+        }
+        Ok(entities)
+    }
+
     pub fn new(state: Arc<AppState>) -> Self {
         Self { state }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_an_unconfigured_monitor_directory_may_be_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let config = serde_json::from_value(json!({
+            "kuma": {"url": "http://127.0.0.1", "tls": {}},
+            "docker": {}, "kubernetes": {}, "files": {}, "data_path": root.path()
+        }))
+        .unwrap();
+        let source = FileSource::new(Arc::new(AppState::new(Arc::new(config)).unwrap()));
+        let path = root.path().join("static-monitors");
+        assert!(source
+            .collect_directory(&path, true)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(source.collect_directory(&path, false).await.is_err());
+        std::fs::write(&path, "").unwrap();
+        assert!(source.collect_directory(&path, false).await.is_err());
     }
 }

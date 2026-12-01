@@ -19,6 +19,61 @@ use std::collections::HashSet;
 use std::time::Instant;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+struct SourceInventory<'a> {
+    desired: HashMap<String, Entity>,
+    missing: Vec<(&'a String, &'a Entity)>,
+}
+
+impl<'a> SourceInventory<'a> {
+    async fn collect(
+        sources: &mut [Box<dyn Source>],
+        current_entities: &'a HashMap<String, Entity>,
+    ) -> Result<Self> {
+        let mut desired: HashMap<String, Entity> = HashMap::new();
+
+        for source in sources {
+            trace!("Querying source: {}", source.name());
+            let entities = source.get_entities().await?;
+            trace!("Got {} entities from source", entities.len());
+            desired.extend(entities);
+        }
+
+        let missing = current_entities
+            .iter()
+            .filter(|(id, _)| !desired.contains_key(*id))
+            .collect_vec();
+
+        Ok(Self { desired, missing })
+    }
+
+    fn take_due_deletions(&self, state: &AppState) -> Result<Vec<EntitySelector>> {
+        if state.config.on_delete == DeleteBehavior::Delete {
+            let delete_at = chrono::Utc::now()
+                + chrono::Duration::seconds(state.config.delete_grace_period as i64);
+
+            for selector in self.missing.iter().flat_map(|(name, entity)| {
+                Sync::create_entity_selector((*name).to_owned(), entity)
+                    .ok()
+                    .flatten()
+            }) {
+                state
+                    .db
+                    .request_to_delete(selector.clone(), delete_at)
+                    .log_warn(std::module_path!(), |e| {
+                        format!(
+                            "Failed to enqueue deletion of {} {}: {}",
+                            selector.type_name(),
+                            selector.name(),
+                            e
+                        )
+                    })?;
+            }
+        }
+
+        state.db.get_entities_to_delete()
+    }
+}
+
 pub struct Sync {
     app_state: Arc<AppState>,
     sources: Vec<Box<dyn Source>>,
@@ -258,19 +313,9 @@ impl Sync {
 
         let current_entities = get_managed_entities(&self.app_state, &kuma).await?;
 
-        let mut new_entities: HashMap<String, Entity> = HashMap::new();
-
-        for source in &mut self.sources {
-            trace!("Querying source: {}", source.name());
-            let entities = source.get_entities().await?;
-            trace!("Got {} entities from source", entities.len());
-            new_entities.extend(entities);
-        }
-
-        let to_delete = current_entities
-            .iter()
-            .filter(|(id, _)| !new_entities.contains_key(*id))
-            .collect_vec();
+        let inventory = SourceInventory::collect(&mut self.sources, &current_entities).await?;
+        let new_entities = &inventory.desired;
+        let to_delete = &inventory.missing;
 
         let to_create = new_entities
             .iter()
@@ -313,30 +358,7 @@ impl Sync {
             }
         }
 
-        if self.app_state.config.on_delete == DeleteBehavior::Delete {
-            let delete_at = chrono::Utc::now()
-                + chrono::Duration::seconds(self.app_state.config.delete_grace_period as i64);
-
-            for selector in to_delete.iter().flat_map(|(name, entity)| {
-                Self::create_entity_selector((*name).to_owned(), entity)
-                    .ok()
-                    .flatten()
-            }) {
-                self.app_state
-                    .db
-                    .request_to_delete(selector.clone(), delete_at)
-                    .log_warn(std::module_path!(), |e| {
-                        format!(
-                            "Failed to enqueue deletion of {} {}: {}",
-                            selector.type_name(),
-                            selector.name(),
-                            e
-                        )
-                    })?;
-            }
-        }
-
-        for entity in self.app_state.db.get_entities_to_delete()? {
+        for entity in inventory.take_due_deletions(&self.app_state)? {
             let name = entity.name().to_owned();
 
             // Entity reappeared, do not delete
@@ -503,3 +525,6 @@ mod uptime_kuma_3_tests {
         )));
     }
 }
+
+#[cfg(test)]
+mod tests;
